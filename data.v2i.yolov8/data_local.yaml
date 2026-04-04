@@ -1,0 +1,29 @@
+# 相对本文件所在目录的路径（在仓库里直接训练用这个，勿用官方包里错误的 ../train）
+path: .
+train: train/images
+val: valid/images
+test: test/images
+
+nc: 21
+names:
+  0: AD_milk
+  1: blue_box
+  2: coca_cola_can
+  3: dongpeng
+  4: fanta_can
+  5: green_box
+  6: jingdian_milk
+  7: lays_crisps
+  8: liziyuan_milk
+  9: mengniu_milk
+  10: pepsi_cola_can
+  11: red_box
+  12: redbull_can
+  13: shuyuan_crisps
+  14: sprite_can
+  15: telunsu_milk
+  16: wanglaoji_can
+  17: wangzai_milk_can
+  18: yangleduo_milk
+  19: yellow_box
+  20: yili_milk

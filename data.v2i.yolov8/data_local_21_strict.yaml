@@ -1,0 +1,30 @@
+# 21 类严格集：不含任何含 labubu 的图像（与 train_nolabubu / prepare 脚本生成的 strict 视图一致）
+# 路径相对仓库根目录，由 Ultralytics 与 data.v2i.yolov8 根拼接解析
+path: data.v2i.yolov8
+train: train_strict21/images
+val: valid_strict21/images
+test: test_strict21/images
+
+nc: 21
+names:
+  0: AD_milk
+  1: blue_box
+  2: coca_cola_can
+  3: dongpeng
+  4: fanta_can
+  5: green_box
+  6: jingdian_milk
+  7: lays_crisps
+  8: liziyuan_milk
+  9: mengniu_milk
+  10: pepsi_cola_can
+  11: red_box
+  12: redbull_can
+  13: shuyuan_crisps
+  14: sprite_can
+  15: telunsu_milk
+  16: wanglaoji_can
+  17: wangzai_milk_can
+  18: yangleduo_milk
+  19: yellow_box
+  20: yili_milk

@@ -1,0 +1,13 @@
+train: ../train/images
+val: ../valid/images
+test: ../test/images
+
+nc: 21
+names: ['AD_milk', 'blue_box', 'coca_cola_can', 'dongpeng', 'fanta_can', 'green_box', 'jingdian_milk', 'lays_crisps', 'liziyuan_milk', 'mengniu_milk', 'pepsi_cola_can', 'red_box', 'redbull_can', 'shuyuan_crisps', 'sprite_can', 'telunsu_milk', 'wanglaoji_can', 'wangzai_milk_can', 'yangleduo_milk', 'yellow_box', 'yili_milk']
+
+roboflow:
+  workspace: supermarket-robot
+  project: data-v5epl
+  version: 2
+  license: CC BY 4.0
+  url: https://universe.roboflow.com/supermarket-robot/data-v5epl/dataset/2

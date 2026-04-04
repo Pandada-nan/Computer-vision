@@ -11,7 +11,12 @@ from typing import Any, Optional
 import cv2
 
 from config import DemoConfig
-from detectors import ColorObjectDetector, Detection, TemplateObjectDetector, YOLOObjectDetector, dominant_color, _COLOR_ZH
+from detectors import Detection, YOLOObjectDetector, dominant_color, _COLOR_ZH
+from roboflow_market_v2 import (
+    ROBOFLOW_CAN_TO_VOICE,
+    ROBOFLOW_FRIENDLY_ZH,
+    SUPERMARKET_V2_CLASSES_LOWER,
+)
 from guidance import GuidanceEngine
 from hand_tracker import HandState, MediaPipeHandTracker
 from speech import SpeechEngine
@@ -22,6 +27,12 @@ from voice_engine import VoiceInteractionEngine
 FLIP_OPTIONS = ["none", "horizontal", "vertical", "both"]
 ROTATE_OPTIONS = ["0", "90", "180", "270"]
 PTT_OPTIONS = ["off", "hold", "toggle"]
+VIEW_OPTIONS = ["blind", "debug"]
+_CONTINUOUS_TRACK_FIRST_FOLLOWUP_S = 3.6
+_CONTINUOUS_TRACK_SPEAK_INTERVAL_S = 3.8
+_CONTINUOUS_TRACK_LOST_INTERVAL_S = 4.0
+_CONTINUOUS_TRACK_FORCE_UPDATE_S = 9.0
+_CONTINUOUS_TRACK_DIST_DELTA_M = 0.18
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Interactive vision-assisted object grasping demo."
@@ -33,21 +44,37 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="webcam: real camera + CV pipeline, synthetic: keyboard-driven mock scene",
     )
     parser.add_argument(
-        "--detector",
-        choices=["color", "yolo", "template"],
-        default="color",
-        help="Object detector type used in webcam mode.",
+        "--model",
+        default="yolov8n.pt",
+        help="YOLO weights: .pt (Ultralytics) or .onnx (ONNX Runtime).",
     )
-    parser.add_argument("--target-label", default="bottle", help="Target label for YOLO detector.")
+    parser.add_argument(
+        "--yolo-conf",
+        type=float,
+        default=0.3,
+        help="Confidence threshold for the main grasp target.",
+    )
+    parser.add_argument(
+        "--yolo-iou",
+        type=float,
+        default=0.5,
+        help="IoU for ONNX NMS (ignored for .pt).",
+    )
+    parser.add_argument(
+        "--yolo-names",
+        default="",
+        help="Optional text file: one class name per line (for custom ONNX class order).",
+    )
+    parser.add_argument("--target-label", default="bottle", help="Target class name (must exist in model).")
     parser.add_argument(
         "--target-labels",
         default="",
         help="Optional comma-separated YOLO labels (e.g., bottle,can,cup).",
     )
     parser.add_argument(
-        "--reference-dir",
-        default="demo/reference_images",
-        help="Reference image folder for template detector.",
+        "--data-yaml",
+        default="",
+        help="YOLO data.yaml path: when set and --target-labels empty, assistant mode loads all class names from it (e.g. Roboflow export).",
     )
     parser.add_argument("--camera-id", type=int, default=0, help="Camera index for webcam mode.")
     parser.add_argument(
@@ -58,8 +85,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--flip",
         choices=["none", "horizontal", "vertical", "both"],
-        default="horizontal",
-        help="Flip webcam frame direction. Default horizontal for front camera (mirror fix).",
+        default="none",
+        help="Flip webcam frame direction. Default none to keep phone-camera left/right consistent.",
     )
     parser.add_argument(
         "--perspective",
@@ -156,12 +183,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional frame limit for quick tests (0 means unlimited).",
     )
     parser.add_argument(
-        "--template-min-inliers",
-        type=int,
-        default=7,
-        help="Template detector inlier threshold (lower = easier detect, more false positives).",
-    )
-    parser.add_argument(
         "--assistant-yolo-conf",
         type=float,
         default=0.25,
@@ -177,6 +198,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--strict-realtime",
         action="store_true",
         help="Enable strict real-time behavior (lower memory, lower lag).",
+    )
+    parser.add_argument(
+        "--priority",
+        choices=["stable", "realtime"],
+        default="stable",
+        help="Guidance priority preset. stable=less jitter, realtime=faster response.",
     )
     return parser
 
@@ -212,17 +239,22 @@ def _draw_webcam_controls(
     rotate: str,
     ptt_mode: str = "off",
     ptt_on: bool = True,
+    view_mode: str = "blind",
 ) -> dict[str, tuple[int, int, int, int]]:
     h, w = frame.shape[:2]
-    bw, bh = 220, 34
-    gap = 8
-    x1 = max(10, w - bw - 12)
-    y1 = 10
+    gap = 10
+    avail = max(320, w - 16 - 3 * gap)
+    bw = max(118, min(210, avail // 4))
+    bh = 44
+    total_w = 4 * bw + 3 * gap
+    x1 = max(4, (w - total_w) // 2)
+    y1 = max(10, h - bh - 12)
 
     rects = {
         "flip": (x1, y1, x1 + bw, y1 + bh),
-        "rotate": (x1, y1 + bh + gap, x1 + bw, y1 + 2 * bh + gap),
-        "ptt": (x1, y1 + 2 * (bh + gap), x1 + bw, y1 + 3 * bh + 2 * gap),
+        "rotate": (x1 + bw + gap, y1, x1 + 2 * bw + gap, y1 + bh),
+        "ptt": (x1 + 2 * (bw + gap), y1, x1 + 3 * bw + 2 * gap, y1 + bh),
+        "mode": (x1 + 3 * (bw + gap), y1, x1 + 4 * bw + 3 * gap, y1 + bh),
     }
 
     for _, (rx1, ry1, rx2, ry2) in rects.items():
@@ -231,31 +263,41 @@ def _draw_webcam_controls(
 
     cv2.putText(
         frame,
-        f"Flip: {flip} (click/F)",
-        (rects["flip"][0] + 8, rects["flip"][1] + 23),
+        f"Flip: {flip} (F)",
+        (rects["flip"][0] + 9, rects["flip"][1] + 28),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.55,
+        0.62,
         (240, 240, 240),
         1,
         cv2.LINE_AA,
     )
     cv2.putText(
         frame,
-        f"Rotate: {rotate} (click/T)",
-        (rects["rotate"][0] + 8, rects["rotate"][1] + 23),
+        f"Rotate: {rotate} (T)",
+        (rects["rotate"][0] + 9, rects["rotate"][1] + 28),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.55,
+        0.62,
         (240, 240, 240),
         1,
         cv2.LINE_AA,
     )
-    ptt_text = f"PTT: {ptt_mode} ({'on' if ptt_on else 'off'}) (click/P)"
+    ptt_text = f"PTT: {ptt_mode}/{('on' if ptt_on else 'off')} (P)"
     cv2.putText(
         frame,
         ptt_text,
-        (rects["ptt"][0] + 8, rects["ptt"][1] + 23),
+        (rects["ptt"][0] + 9, rects["ptt"][1] + 28),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.52,
+        0.56,
+        (240, 240, 240),
+        1,
+        cv2.LINE_AA,
+    )
+    cv2.putText(
+        frame,
+        f"Mode: {view_mode} (U)",
+        (rects["mode"][0] + 9, rects["mode"][1] + 28),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.56,
         (240, 240, 240),
         1,
         cv2.LINE_AA,
@@ -277,6 +319,8 @@ def _make_mouse_callback(ui_state: dict[str, Any]):
                     ui_state["rotate"] = _cycle_option(ROTATE_OPTIONS, ui_state["rotate"])
                 elif name == "ptt":
                     ui_state["ptt_mode"] = _cycle_option(PTT_OPTIONS, ui_state["ptt_mode"])
+                elif name == "mode":
+                    ui_state["view_mode"] = _cycle_option(VIEW_OPTIONS, ui_state["view_mode"])
                 break
 
     return _on_mouse
@@ -367,6 +411,27 @@ _OBJECT_ALIASES: dict[str, list[str]] = {
         "芬大",
         "分大",
     ],
+    "lays_crisps": [
+        "lays",
+        "layscrisps",
+        "乐事",
+        "乐事薯片",
+        "乐视薯片",
+        "乐氏薯片",
+    ],
+    "shuyuan_crisps": [
+        "shuyuan",
+        "shuyuancrisps",
+        "薯愿",
+        "薯愿薯片",
+    ],
+    "yangleduo_milk": [
+        "yangleduo",
+        "yangleduomilk",
+        "yakult",
+        "养乐多",
+        "养乐多乳饮",
+    ],
     "bottle": ["bottle", "瓶子"],
     "can": ["can", "易拉罐", "罐子"],
     "cup": ["cup", "杯子"],
@@ -379,6 +444,9 @@ _OBJECT_ALIAS_KEYS_ORDER: list[str] = [
     "coke",
     "sprite",
     "fanta",
+    "lays_crisps",
+    "shuyuan_crisps",
+    "yangleduo_milk",
     "bottle",
     "can",
     "cup",
@@ -412,6 +480,15 @@ def _infer_drink_from_det(det: Detection) -> str:
     col = (det.color or "").lower()
     if "labubu" in low or "labubiu" in low or "labiubiu" in low:
         return ""
+    if low in ROBOFLOW_CAN_TO_VOICE:
+        canon = ROBOFLOW_CAN_TO_VOICE[low]
+        if canon == "coke":
+            if "orange" in col and "red" not in col:
+                return "fanta"
+            if "+" in col and "orange" in col and "red" in col:
+                return ""
+            return "coke"
+        return canon
     if low == "fanta":
         return "fanta"
     if low == "sprite":
@@ -644,6 +721,11 @@ def _clock_direction(
     ex, ey = _ego_adjust_point(point, frame_shape, perspective_self)
     dx = ex - cx
     dy = cy - ey
+    # 与 _left_right 的“正前方”保持一致：中心带内统一播报 12 点，避免“正前方但3点”冲突。
+    if abs(dx) < w * 0.08:
+        if language.startswith("zh"):
+            return "12点钟方向"
+        return "12 o'clock"
     angle = (math.degrees(math.atan2(dx, dy)) + 360.0) % 360.0
     hour = int((angle + 15) // 30) % 12
     if hour == 0:
@@ -700,6 +782,12 @@ def _clock_hand_to_object(
     ox, oy = _ego_adjust_point(obj_center, frame_shape, perspective_self)
     dx = ox - hx
     dy_north = -(oy - hy)
+    # 与 _left_right_hand_to_object 的“正对手心往前”一致：横向差很小时统一按 12 点。
+    w = frame_shape[1]
+    if abs(dx) < w * 0.06:
+        if language.startswith("zh"):
+            return "12点钟方向"
+        return "12 o'clock"
     angle = (math.degrees(math.atan2(dx, dy_north)) + 360.0) % 360.0
     hour = int((angle + 15) // 30) % 12
     if hour == 0:
@@ -744,6 +832,7 @@ def _bbox_intersection_stats(
 def _hand_grasp_touch_heuristic(
     detection: Detection,
     hand_bbox: Optional[tuple[int, int, int, int]],
+    hand_point: Optional[tuple[int, int]],
     frame_shape: Optional[tuple[int, int, int]],
 ) -> bool:
     """
@@ -753,6 +842,17 @@ def _hand_grasp_touch_heuristic(
     if hand_bbox is None or frame_shape is None:
         return False
     hx1, hy1, hx2, hy2 = hand_bbox
+    # De-weight forearm effect: use a focus box around index-tip when available.
+    if hand_point is not None:
+        hw = max(1, hx2 - hx1)
+        hh = max(1, hy2 - hy1)
+        side = int(max(hw, hh) * 0.62)
+        fx1 = max(hx1, hand_point[0] - side // 2)
+        fy1 = max(hy1, hand_point[1] - side // 2)
+        fx2 = min(hx2, hand_point[0] + side // 2)
+        fy2 = min(hy2, hand_point[1] + side // 2)
+        if fx2 - fx1 >= 16 and fy2 - fy1 >= 16:
+            hx1, hy1, hx2, hy2 = fx1, fy1, fx2, fy2
     hand_area = max(1, (hx2 - hx1) * (hy2 - hy1))
     fh, fw = frame_shape[0], frame_shape[1]
     frame_area = max(1, fh * fw)
@@ -785,11 +885,21 @@ def _index_tip_near_object_touch_qa(
     if hand_point is None or frame_shape is None:
         return False
     x1, y1, x2, y2 = detection.bbox
+    # Strong evidence: fingertip inside real object box.
+    if _point_inside_rect(hand_point[0], hand_point[1], detection.bbox):
+        return True
     bw, bh = max(1, x2 - x1), max(1, y2 - y1)
-    pad_x = int(bw * 0.28)
-    pad_y = int(bh * 0.28)
+    # Keep expansion tighter to avoid perspective "borrowed overlap".
+    pad_x = int(bw * 0.14)
+    pad_y = int(bh * 0.14)
     exp = (x1 - pad_x, y1 - pad_y, x2 + pad_x, y2 + pad_y)
-    return _point_inside_rect(hand_point[0], hand_point[1], exp)
+    if not _point_inside_rect(hand_point[0], hand_point[1], exp):
+        return False
+    # Extra gate: fingertip should be close to real object boundary/inside.
+    nx = min(max(hand_point[0], x1), x2)
+    ny = min(max(hand_point[1], y1), y2)
+    d = math.hypot(hand_point[0] - nx, hand_point[1] - ny)
+    return d <= (0.11 * math.hypot(bw, bh))
 
 
 def _hand_touching_object(
@@ -864,6 +974,28 @@ def _hand_touching_object(
     return False
 
 
+def _is_touch_confirmed_for_qa(
+    detection: Detection,
+    hand_point: Optional[tuple[int, int]],
+    hand_bbox: Optional[tuple[int, int, int, int]],
+    frame_shape: Optional[tuple[int, int, int]],
+) -> bool:
+    """
+    Conservative touch confirmation for spoken QA.
+    Avoid "nearby but not touched yet" false positives by requiring:
+    1) robust overlap-based touch, OR
+    2) grasp-overlap + fingertip-near together.
+    """
+    if _hand_touching_object(detection, hand_point, hand_bbox, frame_shape):
+        return True
+    if (
+        _hand_grasp_touch_heuristic(detection, hand_bbox, hand_point, frame_shape)
+        and _index_tip_near_object_touch_qa(detection, hand_point, frame_shape)
+    ):
+        return True
+    return False
+
+
 def _hand_reference_point(
     hand_point: Optional[tuple[int, int]],
     hand_bbox: Optional[tuple[int, int, int, int]],
@@ -889,10 +1021,7 @@ def _estimate_distance_m(
 
     ref = _hand_reference_point(hand_point, hand_bbox)
     if ref is not None:
-        if _hand_touching_object(detection, hand_point, hand_bbox, frame_shape) or (
-            hand_bbox is not None
-            and _hand_grasp_touch_heuristic(detection, hand_bbox, frame_shape)
-        ):
+        if _is_touch_confirmed_for_qa(detection, hand_point, hand_bbox, frame_shape):
             return 0.0
         diag = math.hypot(w, h)
         dx = detection.center[0] - ref[0]
@@ -960,6 +1089,8 @@ def _friendly_label(
             base = "可乐" if is_zh else "Coke"
         else:
             base = mapping_zh.get(low, label) if is_zh else mapping_en.get(low, label)
+    elif low in ROBOFLOW_FRIENDLY_ZH:
+        base = ROBOFLOW_FRIENDLY_ZH[low] if is_zh else label.replace("_", " ")
     else:
         base = mapping_zh.get(low, label) if is_zh else mapping_en.get(low, label)
 
@@ -1023,7 +1154,6 @@ def _matches_requested_object(
         elif inferred != "":
             label_ok = False
         else:
-            # 颜色串为空或说不清：只信已与 requested 一致的规范标签
             label_ok = label == requested
         # YOLO/模板错标修正（覆盖上面的 False）
         if requested == "sprite" and label == "coke" and "green" in col and "orange" not in col:
@@ -1066,7 +1196,10 @@ def _is_labubu_detection(d: Detection) -> bool:
 
 
 def _is_drink_detection(d: Detection) -> bool:
-    return d.label.lower() in {"bottle", "can", "cup", "coke", "fanta", "sprite"}
+    low = d.label.lower()
+    if low in SUPERMARKET_V2_CLASSES_LOWER:
+        return True
+    return low in {"bottle", "can", "cup", "coke", "fanta", "sprite"}
 
 
 def _bbox_area(b: tuple[int, int, int, int]) -> int:
@@ -1163,25 +1296,34 @@ def _dedupe_labubu_spatial(
     *,
     drinks_present: bool,
 ) -> list[Detection]:
-    """多个不重叠的误检拉布布：按置信度 + 中心距做 NMS，有饮料时最多保留 2 只。"""
+    """Labubu spatial de-duplication without suppressing nearby different dolls."""
     labu = [d for d in dets if _is_labubu_detection(d)]
     others = [d for d in dets if not _is_labubu_detection(d)]
     if len(labu) <= 1:
         return dets
-    fh, fw = frame_shape[0], frame_shape[1]
-    diag = max(1.0, math.hypot(fw, fh))
-    min_d = diag * (0.175 if drinks_present else 0.13)
     labu.sort(key=lambda x: -x.confidence)
     kept: list[Detection] = []
-    centers: list[tuple[int, int]] = []
     for d in labu:
         cx, cy = d.center
-        if any(math.hypot(cx - kx, cy - ky) < min_d for kx, ky in centers):
+        is_dup = False
+        for kd in kept:
+            kx, ky = kd.center
+            dist = math.hypot(cx - kx, cy - ky)
+            dw = max(1, d.bbox[2] - d.bbox[0])
+            dh = max(1, d.bbox[3] - d.bbox[1])
+            kw = max(1, kd.bbox[2] - kd.bbox[0])
+            kh = max(1, kd.bbox[3] - kd.bbox[1])
+            local_scale = min(math.hypot(dw, dh), math.hypot(kw, kh))
+            iou_v = _iou(d.bbox, kd.bbox)
+            # Duplicate when both center and overlap strongly indicate the same doll.
+            if iou_v >= 0.42 or (dist <= 0.44 * local_scale and iou_v >= 0.18):
+                is_dup = True
+                break
+        if is_dup:
             continue
-        centers.append((cx, cy))
         kept.append(d)
     drink_n = sum(1 for d in dets if _is_drink_detection(d))
-    max_keep = 1 if (drinks_present and drink_n >= 2) else (2 if drinks_present else 3)
+    max_keep = 1 if (drinks_present and drink_n >= 2) else (2 if drinks_present else 4)
     if len(kept) > max_keep:
         kept = kept[:max_keep]
     return others + kept
@@ -1446,6 +1588,8 @@ def _stable_label_priority(lb: str) -> int:
         return 100
     if x in {"fanta", "coke", "sprite"}:
         return 80
+    if x in ROBOFLOW_CAN_TO_VOICE:
+        return 80
     if x in {"bottle", "can", "cup"}:
         return 10
     return 25
@@ -1464,6 +1608,15 @@ def _canonical_product_label(det: Detection) -> str:
 
     if "labubu" in low or "labubiu" in low or "labiubiu" in low:
         return "labubu"
+    if low in ROBOFLOW_CAN_TO_VOICE:
+        canon = ROBOFLOW_CAN_TO_VOICE[low]
+        if canon == "coke":
+            if "orange" in col and "red" not in col:
+                return "fanta"
+            if "+" in col and "orange" in col and "red" in col:
+                return "bottle"
+            return "coke"
+        return canon
     if low == "fanta":
         return "fanta"
     if low == "sprite":
@@ -1745,6 +1898,67 @@ def _is_touch_confirm_question(utterance: str, raw: str, t: str) -> bool:
     return True
 
 
+def _build_dynamic_object_query_hint(
+    detections: list[Detection],
+    frame_shape: tuple[int, int, int],
+    language: str,
+    *,
+    drink_hints: bool = False,
+    limit: int = 3,
+) -> str:
+    """Build follow-up query examples from currently visible objects."""
+    is_zh = language.startswith("zh")
+    if not detections:
+        return (
+            "没听清你想找哪一样东西。你可以先问：前面有什么。"
+            if is_zh
+            else "I didn't catch which object. You can ask: what is in front."
+        )
+
+    seen_id: set[str] = set()
+    labels: list[str] = []
+    for d in sorted(detections, key=lambda x: x.confidence, reverse=True):
+        key = _ask_all_dedupe_key(d, frame_shape)
+        if key in seen_id:
+            continue
+        seen_id.add(key)
+        label = _friendly_label(d.label, language, d.color, drink_hints=drink_hints)
+        if label in labels:
+            continue
+        labels.append(label)
+        if len(labels) >= max(1, limit):
+            break
+
+    if not labels:
+        return (
+            "没听清你想找哪一样东西。你可以先问：前面有什么。"
+            if is_zh
+            else "I didn't catch which object. You can ask: what is in front."
+        )
+
+    if is_zh:
+        asks = [f"{name}在哪" for name in labels]
+        if len(asks) == 1:
+            return f"没听清你想找哪一样东西。你可以试着问：{asks[0]}，或者说前面有什么。"
+        return (
+            "没听清你想找哪一样东西。你可以试着问："
+            + "、".join(asks[:-1])
+            + f"或{asks[-1]}，或者说前面有什么。"
+        )
+
+    asks_en = [f"where is the {name}" for name in labels]
+    if len(asks_en) == 1:
+        return (
+            f"I didn't catch which object. Try asking: {asks_en[0]}, "
+            "or what is in front."
+        )
+    return (
+        "I didn't catch which object. Try asking: "
+        + ", ".join(asks_en[:-1])
+        + f", or {asks_en[-1]}, or what is in front."
+    )
+
+
 def _reply_scene_query(
     utterance: str,
     detections: list[Detection],
@@ -1767,6 +1981,7 @@ def _reply_scene_query(
     is_zh = language.startswith("zh")
     requested = _canonical_object_from_text(utterance)
     req_color = _color_from_text(utterance)
+    instance_side = _extract_instance_side_preference(utterance)
     has_where = any(
         k in t
         for k in [
@@ -1863,12 +2078,20 @@ def _reply_scene_query(
                         f"你可以先问「{disp_zh}在哪」。"
                     )
                 return f"I don't see {name}, so I can't tell if you're touching it. Try asking where it is."
+            side_tl = _filter_hits_by_instance_side(
+                tl, instance_side, frame_shape, perspective_self,
+            )
+            if instance_side and not side_tl:
+                sw = _side_word(instance_side, language)
+                ow = _side_word(_opposite_side(instance_side), language)
+                if is_zh:
+                    return f"我看到了{_continuous_track_target_label({'requested': requested, 'req_color': req_color}, language)}，但{sw}没有，当前主要在{ow}。"
+                return f"I can see the {requested}, but not on the {sw}; it is mostly on the {ow}."
+            tl_for_touch = side_tl if side_tl else tl
             touched_ok = [
                 d
-                for d in tl
-                if _hand_touching_object(d, hand_point, hand_bbox, frame_shape)
-                or _hand_grasp_touch_heuristic(d, hand_bbox, frame_shape)
-                or _index_tip_near_object_touch_qa(d, hand_point, frame_shape)
+                for d in tl_for_touch
+                if _is_touch_confirmed_for_qa(d, hand_point, hand_bbox, frame_shape)
             ]
             if touched_ok:
                 names = [
@@ -1886,7 +2109,7 @@ def _reply_scene_query(
                     return f"Yes. You're touching {names[0]}."
                 return "Yes. You're touching: " + ", ".join(names) + "."
             best = _pick_best_detection(
-                tl,
+                tl_for_touch,
                 requested,
                 requested_color=req_color,
                 nav_point=href,
@@ -1917,9 +2140,7 @@ def _reply_scene_query(
         touched = [
             d
             for d in detections
-            if _hand_touching_object(d, hand_point, hand_bbox, frame_shape)
-            or _hand_grasp_touch_heuristic(d, hand_bbox, frame_shape)
-            or _index_tip_near_object_touch_qa(d, hand_point, frame_shape)
+            if _is_touch_confirmed_for_qa(d, hand_point, hand_bbox, frame_shape)
         ]
         if touched:
             names = [
@@ -1983,14 +2204,11 @@ def _reply_scene_query(
     if not target_list:
         # 解析不出物体名却问了「在哪/多远」时，不能默认拿全场最高分的瓶子来答
         if not requested and (has_where or has_distance):
-            if is_zh:
-                return (
-                    "没听清你想找哪一样东西。可以试着说：拉布布在哪、可乐或芬达在哪，"
-                    "或者说前面有什么。"
-                )
-            return (
-                "I didn't catch which object. Try: where is Labubu, where is the Coke or Fanta, "
-                "or what is in front."
+            return _build_dynamic_object_query_hint(
+                detections,
+                frame_shape,
+                language,
+                drink_hints=drink_hints,
             )
         target_list = detections
     if not target_list:
@@ -1998,14 +2216,30 @@ def _reply_scene_query(
             "No detections available now. You can ask: what is in front, or where is an object."
         )
 
+    side_target_list = _filter_hits_by_instance_side(
+        target_list, instance_side, frame_shape, perspective_self,
+    )
+    if instance_side and target_list and not side_target_list:
+        side_name = _side_word(instance_side, language)
+        opp_side_name = _side_word(_opposite_side(instance_side), language)
+        spoken_req = _continuous_track_target_label(
+            {"requested": requested, "req_color": req_color}, language,
+        )
+        if is_zh:
+            return f"我看到了{spoken_req}，但{side_name}没有，当前主要在{opp_side_name}。"
+        return f"I can see {spoken_req}, but not on the {side_name}; it is mostly on the {opp_side_name}."
+    picked_list = side_target_list if side_target_list else target_list
+
     loc_question = has_where or has_distance
     href = _hand_reference_point(hand_point, hand_bbox)
-    best = _pick_best_detection(
-        target_list,
+    best = _pick_requested_instance_detection(
+        picked_list,
         requested if requested else "",
-        requested_color=req_color,
+        req_color,
         nav_point=href,
         frame_shape=frame_shape,
+        perspective_self=perspective_self,
+        instance_side=instance_side,
         labubu_where_query=(requested == "labubu" and loc_question),
     )
     spoken_label = _reply_spoken_label(
@@ -2218,6 +2452,369 @@ def _normalize_utterance(text: str) -> str:
     return re.sub(r"[^\w\u4e00-\u9fff]+", "", text.lower())
 
 
+def _extract_instance_side_preference(utterance: str) -> str:
+    raw = (utterance or "").lower()
+    t = raw.replace(" ", "")
+    if not t:
+        return ""
+    # "左右" is ambiguous and should not force an instance lock.
+    if "左右" in t or "leftorright" in t:
+        return ""
+    has_left = any(x in t for x in ["左边", "左面", "左侧", "左手边", "靠左", "在左"]) or any(
+        _phrase_in_utterance(raw, x) for x in ["left", "on the left", "left side"]
+    )
+    has_right = any(x in t for x in ["右边", "右面", "右侧", "右手边", "靠右", "在右"]) or any(
+        _phrase_in_utterance(raw, x) for x in ["right", "on the right", "right side"]
+    )
+    if has_left and not has_right:
+        return "left"
+    if has_right and not has_left:
+        return "right"
+    return ""
+
+
+def _point_side(
+    point: tuple[int, int],
+    frame_shape: tuple[int, int, int],
+    perspective_self: bool,
+) -> str:
+    _h, w = frame_shape[:2]
+    cx = w / 2.0
+    ex, _ = _ego_adjust_point(point, frame_shape, perspective_self)
+    if abs(ex - cx) < w * 0.08:
+        return "center"
+    return "right" if ex > cx else "left"
+
+
+def _filter_hits_by_instance_side(
+    hits: list[Detection],
+    instance_side: str,
+    frame_shape: tuple[int, int, int],
+    perspective_self: bool,
+) -> list[Detection]:
+    side = (instance_side or "").strip().lower()
+    if side not in {"left", "right"}:
+        return list(hits)
+    exact = [
+        d for d in hits if _point_side(d.center, frame_shape, perspective_self) == side
+    ]
+    if exact:
+        return exact
+    return []
+
+
+def _side_word(side: str, language: str) -> str:
+    is_zh = language.startswith("zh")
+    if (side or "").lower() == "left":
+        return "左边" if is_zh else "left side"
+    if (side or "").lower() == "right":
+        return "右边" if is_zh else "right side"
+    return "这边" if is_zh else "this side"
+
+
+def _opposite_side(side: str) -> str:
+    s = (side or "").lower()
+    if s == "left":
+        return "right"
+    if s == "right":
+        return "left"
+    return ""
+
+
+def _pick_requested_instance_detection(
+    hits: list[Detection],
+    requested: str,
+    req_color: str,
+    *,
+    nav_point: Optional[tuple[int, int]],
+    frame_shape: tuple[int, int, int],
+    perspective_self: bool,
+    instance_side: str = "",
+    locked_center: Optional[tuple[float, float]] = None,
+    labubu_where_query: bool = False,
+) -> Detection:
+    candidates = _filter_hits_by_instance_side(
+        hits, instance_side, frame_shape, perspective_self,
+    )
+    if not candidates:
+        candidates = list(hits)
+    if locked_center is not None and candidates:
+        lx, ly = float(locked_center[0]), float(locked_center[1])
+        return min(
+            candidates,
+            key=lambda d: (
+                math.hypot(float(d.center[0]) - lx, float(d.center[1]) - ly),
+                -float(d.confidence),
+            ),
+        )
+    return _pick_best_detection(
+        candidates,
+        requested,
+        requested_color=req_color,
+        nav_point=nav_point,
+        frame_shape=frame_shape,
+        labubu_where_query=labubu_where_query,
+    )
+
+
+def _extract_continuous_track_request(utterance: str) -> Optional[dict[str, str]]:
+    raw = utterance.lower()
+    t = raw.replace(" ", "")
+    requested = _canonical_object_from_text(utterance)
+    if not requested:
+        return None
+    if _is_touch_confirm_question(utterance, raw, t):
+        return None
+    has_where = any(
+        k in t
+        for k in [
+            "在哪",
+            "哪边",
+            "哪里",
+            "方位",
+            "方向",
+            "几点",
+            "where",
+            "direction",
+            "position",
+            "whichside",
+            "which side",
+        ]
+    )
+    has_distance = any(
+        k in t
+        for k in [
+            "多远",
+            "还有多远",
+            "多少米",
+            "距离",
+            "distance",
+            "howfar",
+            "how far",
+            "howmanymeters",
+            "how many meters",
+        ]
+    )
+    if not (has_where or has_distance):
+        return None
+    return {
+        "requested": requested,
+        "req_color": _color_from_text(utterance),
+        "instance_side": _extract_instance_side_preference(utterance),
+    }
+
+
+def _continuous_track_target_label(track: dict[str, Any], language: str) -> str:
+    req = str(track.get("requested", "")).strip().lower()
+    req_color = str(track.get("req_color", "")).strip().lower()
+    is_zh = language.startswith("zh")
+    disp_zh = {
+        "fanta": "芬达",
+        "coke": "可乐",
+        "sprite": "雪碧",
+        "labubu": "拉布布",
+        "bottle": "瓶子",
+        "can": "易拉罐",
+        "cup": "杯子",
+        "phone": "手机",
+        "cell phone": "手机",
+    }.get(req, req if req else "目标")
+    if is_zh:
+        side = str(track.get("instance_side", "")).strip().lower()
+        side_prefix = "左边" if side == "left" else ("右边" if side == "right" else "")
+        if req_color:
+            base = f"{_COLOR_ZH.get(req_color, req_color)}{disp_zh}"
+        else:
+            base = disp_zh
+        return f"{side_prefix}{base}" if side_prefix else base
+    side = str(track.get("instance_side", "")).strip().lower()
+    side_prefix_en = "left " if side == "left" else ("right " if side == "right" else "")
+    if req_color:
+        return f"{side_prefix_en}{req_color} {req}".strip()
+    return f"{side_prefix_en}{(req or 'target')}".strip()
+
+
+def _build_active_track_state(
+    track_req: dict[str, str],
+    detections: list[Detection],
+    hand_point: Optional[tuple[int, int]],
+    hand_bbox: Optional[tuple[int, int, int, int]],
+    frame_shape: tuple[int, int, int],
+    lang: str,
+    *,
+    perspective_self: bool,
+    now_ts: float,
+) -> dict[str, Any]:
+    requested = str(track_req.get("requested", "")).strip().lower()
+    req_color = str(track_req.get("req_color", "")).strip().lower()
+    instance_side = str(track_req.get("instance_side", "")).strip().lower()
+    href = _hand_reference_point(hand_point, hand_bbox)
+    lock_center: Optional[tuple[float, float]] = None
+    hits = [d for d in detections if _matches_requested_object(d, requested, req_color)]
+    side_hits = _filter_hits_by_instance_side(hits, instance_side, frame_shape, perspective_self)
+    seed = side_hits if side_hits else hits
+    if seed:
+        picked = _pick_best_detection(
+            seed,
+            requested,
+            requested_color=req_color,
+            nav_point=href,
+            frame_shape=frame_shape,
+            labubu_where_query=(requested == "labubu"),
+        )
+        lock_center = (float(picked.center[0]), float(picked.center[1]))
+    return {
+        "requested": requested,
+        "req_color": req_color,
+        "instance_side": instance_side,
+        "lang": lang,
+        "last_dist_m": -1.0,
+        "last_text": "",
+        "last_spoken_kind": "",
+        "last_spoken_dist_m": -1.0,
+        "last_spoken_ts": 0.0,
+        "touch_streak": 0,
+        "next_speak_ts": now_ts + _CONTINUOUS_TRACK_FIRST_FOLLOWUP_S,
+        "locked_center": lock_center,
+    }
+
+
+def _build_continuous_track_update(
+    track: dict[str, Any],
+    detections: list[Detection],
+    hand_point: Optional[tuple[int, int]],
+    hand_bbox: Optional[tuple[int, int, int, int]],
+    frame_shape: tuple[int, int, int],
+    *,
+    perspective_self: bool,
+    drink_hints: bool,
+) -> tuple[str, str, float]:
+    lang = str(track.get("lang", "zh"))
+    is_zh = lang.startswith("zh")
+    requested = str(track.get("requested", "")).strip().lower()
+    req_color = str(track.get("req_color", "")).strip().lower()
+    instance_side = str(track.get("instance_side", "")).strip().lower()
+    target_label = _continuous_track_target_label(track, lang)
+    href = _hand_reference_point(hand_point, hand_bbox)
+
+    target_hits = [
+        d for d in detections if _matches_requested_object(d, requested, req_color)
+    ]
+
+    if not target_hits:
+        if is_zh:
+            return (f"我暂时看不到{target_label}，我会继续帮你找。", "lost", -1.0)
+        return (f"I cannot see {target_label} right now. I will keep tracking.", "lost", -1.0)
+
+    side_hits = _filter_hits_by_instance_side(
+        target_hits, instance_side, frame_shape, perspective_self,
+    )
+    if instance_side and target_hits and not side_hits:
+        side_name = _side_word(instance_side, lang)
+        opp_side_name = _side_word(_opposite_side(instance_side), lang)
+        if is_zh:
+            return (f"我看到了{target_label}，但{side_name}没有，当前主要在{opp_side_name}。", "lost", -1.0)
+        return (f"I can see {target_label}, but not on the {side_name}; it is mostly on the {opp_side_name}.", "lost", -1.0)
+    focus_hits = side_hits if side_hits else target_hits
+
+    touched = [
+        d
+        for d in focus_hits
+        if _is_touch_confirmed_for_qa(d, hand_point, hand_bbox, frame_shape)
+    ]
+    if touched:
+        names = list(
+            dict.fromkeys(
+                _reply_spoken_label(
+                    d, requested, lang, req_color, drink_hints=drink_hints,
+                )
+                for d in touched
+            )
+        )
+        if is_zh:
+            if len(names) == 1:
+                return (f"太好了，你已经摸到{names[0]}了。持续引导结束。", "touched", 0.0)
+            return ("太好了，你已经摸到了：" + "、".join(names) + "。持续引导结束。", "touched", 0.0)
+        if len(names) == 1:
+            return (f"Great. You are touching {names[0]}. Continuous guidance ended.", "touched", 0.0)
+        return ("Great. You are touching: " + ", ".join(names) + ". Continuous guidance ended.", "touched", 0.0)
+
+    locked_center = track.get("locked_center")
+    if (
+        isinstance(locked_center, (tuple, list))
+        and len(locked_center) >= 2
+    ):
+        lock_tuple: Optional[tuple[float, float]] = (
+            float(locked_center[0]),
+            float(locked_center[1]),
+        )
+    else:
+        lock_tuple = None
+    best = _pick_requested_instance_detection(
+        focus_hits,
+        requested,
+        req_color,
+        nav_point=href,
+        frame_shape=frame_shape,
+        perspective_self=perspective_self,
+        instance_side=instance_side,
+        locked_center=lock_tuple,
+        labubu_where_query=(requested == "labubu"),
+    )
+    if lock_tuple is None:
+        track["locked_center"] = (float(best.center[0]), float(best.center[1]))
+    else:
+        nx = 0.65 * lock_tuple[0] + 0.35 * float(best.center[0])
+        ny = 0.65 * lock_tuple[1] + 0.35 * float(best.center[1])
+        track["locked_center"] = (nx, ny)
+    spoken_label = _reply_spoken_label(
+        best, requested, lang, req_color, drink_hints=drink_hints,
+    )
+    if href is None:
+        if is_zh:
+            return (
+                f"我还看不到你的手。{spoken_label}还在画面里，先把手伸到镜头里，我继续引导你。",
+                "need_hand",
+                -1.0,
+            )
+        return (
+            f"I cannot see your hand yet. {spoken_label} is still visible. "
+            "Put your hand in view and I will keep guiding.",
+            "need_hand",
+            -1.0,
+        )
+
+    lr = _left_right_hand_to_object(
+        href, best.center, frame_shape, lang, perspective_self,
+    )
+    clock = _clock_hand_to_object(
+        href, best.center, frame_shape, lang, perspective_self,
+    )
+    cam_m = _estimate_distance_m(best, frame_shape, hand_point, hand_bbox)
+    prev_dist = float(track.get("last_dist_m", -1.0))
+    progress = ""
+    if prev_dist > 0.0 and cam_m > 0.0:
+        delta = prev_dist - cam_m
+        if delta > 0.12:
+            progress = "方向很对，你在靠近。" if is_zh else "Good direction, you are getting closer."
+        elif delta < -0.12:
+            progress = (
+                f"有点走远了，往{lr}修正一点。"
+                if is_zh
+                else f"You're moving away, correct a bit to the {lr}."
+            )
+        else:
+            progress = "继续慢慢摸索，我在跟着你。" if is_zh else "Keep moving slowly, I'm tracking with you."
+
+    base = (
+        f"{spoken_label}在{lr}，约{clock}，{_dist_phrase_zh(cam_m, for_location_question=True)}。"
+        if is_zh
+        else f"{spoken_label} is at {clock} ({lr}), {_dist_phrase_en(cam_m, for_location_question=True)}."
+    )
+    text = f"{base}{progress}" if progress else base
+    return (text, "guiding", cam_m)
+
+
 def _speak_and_gate(
     text: str,
     speech: SpeechEngine,
@@ -2387,16 +2984,32 @@ def _build_merged_for_qa(
     return [], False
 
 
+def _assistant_target_labels(args: argparse.Namespace) -> list[str]:
+    labels = [x.strip().lower() for x in args.target_labels.split(",") if x.strip()]
+    if labels:
+        return labels
+    dy = getattr(args, "data_yaml", "").strip()
+    if dy:
+        from yolo_dataset_yaml import load_class_names_from_data_yaml
+
+        path = Path(dy)
+        loaded = [x.strip().lower() for x in load_class_names_from_data_yaml(path) if x.strip()]
+        if loaded:
+            return loaded
+    return ["bottle", "can", "cup", "labubu"]
+
+
 def make_detector(args: argparse.Namespace, cfg: DemoConfig) -> Any:
+    _ = cfg
     labels = [x.strip() for x in args.target_labels.split(",") if x.strip()]
-    if args.detector == "color":
-        return ColorObjectDetector(min_contour_area=cfg.min_contour_area, label=args.target_label)
-    if args.detector == "template":
-        return TemplateObjectDetector(reference_dir=args.reference_dir, label=args.target_label)
+    yn = args.yolo_names.strip()
     return YOLOObjectDetector(
         target_label=args.target_label,
         target_labels=labels,
-        conf_threshold=0.3,
+        model_path=args.model,
+        conf_threshold=args.yolo_conf,
+        iou_threshold=args.yolo_iou,
+        class_names_file=yn or None,
     )
 
 
@@ -2417,6 +3030,12 @@ def init_csv_logger(log_file: str) -> tuple[Optional[Any], Optional[csv.writer]]
             "distance_px",
             "instruction",
             "fps",
+            "active_track_on",
+            "active_track_requested",
+            "active_track_side",
+            "active_track_kind",
+            "active_track_dist_m",
+            "active_track_locked_side",
         ]
     )
     return fp, writer
@@ -2459,6 +3078,14 @@ def draw_object(frame, detection: Optional[Detection]) -> None:
         return
     x1, y1, x2, y2 = detection.bbox
     low = detection.label.lower()
+    # Display-only suppression: when a huge low-confidence "labubu" covers most of frame
+    # (commonly face/foreground false positive), skip drawing to reduce UI pollution.
+    if "labubu" in low or "labubiu" in low or "labiubiu" in low:
+        fh, fw = frame.shape[:2]
+        area_ratio = max(1, (x2 - x1) * (y2 - y1)) / max(1, fh * fw)
+        touches_edges = int(x1 <= 3) + int(y1 <= 3) + int(x2 >= fw - 3) + int(y2 >= fh - 3)
+        if (area_ratio >= 0.46 or touches_edges >= 2) and detection.confidence < 0.72:
+            return
     # 模板拉布布更容易闪断，用更粗、品红色框便于和 YOLO 饮料区分
     if "labubu" in low or "labubiu" in low or "labiubiu" in low:
         color = (255, 0, 255)
@@ -2501,6 +3128,30 @@ def draw_hand(frame, hand_state: Optional[HandState]) -> None:
     )
 
 
+def _track_label_for_ui(raw: str) -> str:
+    t = (raw or "").strip()
+    if not t or t.lower() in {"any", "*"}:
+        return "ANY"
+    canon = _canonical_object_from_text(t)
+    if canon == "labubu":
+        return "LABUBU"
+    if canon == "coke":
+        return "COKE"
+    if canon == "fanta":
+        return "FANTA"
+    if canon == "sprite":
+        return "SPRITE"
+    if canon == "lays_crisps":
+        return "LAYS"
+    if canon == "shuyuan_crisps":
+        return "SHUYUAN"
+    if canon == "yangleduo_milk":
+        return "YANGLEDUO"
+    if canon:
+        return canon.upper().replace(" ", "_")
+    return "CUSTOM"
+
+
 def draw_status(
     frame,
     instruction: str,
@@ -2509,38 +3160,111 @@ def draw_status(
     mode: str,
     flip: str = "none",
     rotate: str = "0",
+    *,
+    view_mode: str = "debug",
+    voice_on: bool = False,
+    target_label: str = "any",
+    guide_state: str = "idle",
+    next_speak_countdown_s: float = -1.0,
+    touch_hint_active: bool = False,
 ) -> None:
     if distance_px is None:
         distance_text = "distance: N/A"
     else:
         distance_text = f"distance: {distance_px:.1f}px"
 
+    if view_mode == "blind":
+        # Minimal overlay for accessibility use: avoid dense debug text.
+        h = frame.shape[0]
+        top = max(0, h - 64)
+        cv2.rectangle(frame, (0, top), (frame.shape[1], h), (20, 20, 20), -1)
+        concise_status = guide_state.upper()
+        line = (
+            f"UI: blind | VOICE:{'ON' if voice_on else 'OFF'} | "
+            f"TARGET:{_track_label_for_ui(target_label)} | GUIDE:{concise_status}"
+        )
+        cv2.putText(
+            frame,
+            line[:1000],
+            (18, h - 38),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            (220, 235, 220),
+            1,
+            cv2.LINE_AA,
+        )
+        cv2.putText(
+            frame,
+            "Q quit | U debug",
+            (18, h - 14),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.54,
+            (180, 180, 180),
+            1,
+            cv2.LINE_AA,
+        )
+        return
+
+    # Fixed top status bar with 3 core fields.
+    cv2.rectangle(frame, (0, 0), (frame.shape[1], 62), (18, 18, 18), -1)
+    sections = [18, max(180, frame.shape[1] // 3), max(360, (2 * frame.shape[1]) // 3)]
+    voice_color = (70, 210, 70) if voice_on else (120, 120, 120)
+    guide_color = (70, 210, 70) if guide_state.lower() == "active" else (
+        (80, 180, 255) if guide_state.lower() in {"ready", "idle"} else (30, 180, 255)
+    )
+    cv2.circle(frame, (sections[0] - 8, 22), 5, voice_color, -1)
+    cv2.putText(
+        frame, f"VOICE: {'ON' if voice_on else 'OFF'}",
+        (sections[0], 27), cv2.FONT_HERSHEY_SIMPLEX, 0.62, (235, 235, 235), 1, cv2.LINE_AA,
+    )
+    cv2.putText(
+        frame, f"TRACK: {_track_label_for_ui(target_label)}",
+        (sections[1], 27), cv2.FONT_HERSHEY_SIMPLEX, 0.62, (235, 235, 235), 1, cv2.LINE_AA,
+    )
+    cv2.circle(frame, (sections[2] - 8, 22), 5, guide_color, -1)
+    cv2.putText(
+        frame, f"GUIDE: {guide_state.upper()}",
+        (sections[2], 27), cv2.FONT_HERSHEY_SIMPLEX, 0.62, (235, 235, 235), 1, cv2.LINE_AA,
+    )
+    if next_speak_countdown_s >= 0.0:
+        c = max(0.0, next_speak_countdown_s)
+        cv2.circle(frame, (frame.shape[1] - 130, 46), 7, (130, 200, 255), -1)
+        cv2.putText(
+            frame, f"TTS {c:.1f}s",
+            (frame.shape[1] - 116, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (200, 225, 255), 1, cv2.LINE_AA,
+        )
+    if touch_hint_active:
+        cv2.putText(
+            frame, "TOUCH CONFIRM: 3 FRAMES",
+            (18, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (120, 255, 120), 1, cv2.LINE_AA,
+        )
+
     cv2.putText(
         frame,
         f"mode: {mode} | flip:{flip} rotate:{rotate} | {distance_text} | fps: {fps:.1f}",
-        (18, 28),
+        (18, 88),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.55,
+        0.52,
         (80, 220, 80),
-        2,
+        1,
         cv2.LINE_AA,
     )
     cv2.putText(
         frame,
-        instruction,
-        (18, 56),
+        f"detail: guide={guide_state.lower()}",
+        (18, 112),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.65,
-        (255, 255, 255),
-        2,
+        0.56,
+        (235, 235, 235),
+        1,
         cv2.LINE_AA,
     )
     cv2.putText(
         frame,
-        "Press Q to quit",
+        "Q quit | U blind/debug | F flip | T rotate | P PTT",
         (18, frame.shape[0] - 16),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.6,
+        0.52,
         (210, 210, 210),
         1,
         cv2.LINE_AA,
@@ -2602,6 +3326,13 @@ def _handle_voice_action(
 
 
 def run_webcam(args: argparse.Namespace, cfg: DemoConfig) -> None:
+    if args.priority == "stable":
+        args.strict_realtime = False
+        args.memory_ttl = max(args.memory_ttl, 4.0)
+        args.assistant_yolo_conf = min(args.assistant_yolo_conf, 0.20)
+    elif args.priority == "realtime":
+        args.strict_realtime = True
+
     if args.strict_realtime:
         # Favor strict live state over temporal smoothing.
         args.memory_ttl = min(args.memory_ttl, 0.8)
@@ -2615,6 +3346,7 @@ def run_webcam(args: argparse.Namespace, cfg: DemoConfig) -> None:
         "flip": args.flip,
         "rotate": args.rotate,
         "ptt_mode": args.ptt_mode,
+        "view_mode": "blind",
         "rects": {},
     }
     cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
@@ -2632,30 +3364,21 @@ def run_webcam(args: argparse.Namespace, cfg: DemoConfig) -> None:
 
     detector = make_detector(args, cfg)
     assistant_yolo = None
-    assistant_template = None
     if args.assistant_mode:
-        yolo_labels = [x.strip().lower() for x in args.target_labels.split(",") if x.strip()]
-        if not yolo_labels:
-            # Exclude cell phone by default — laptop screen is often mis-detected as phone.
-            yolo_labels = ["bottle", "can", "cup"]
+        yolo_labels = _assistant_target_labels(args)
         try:
+            yn = args.yolo_names.strip()
             assistant_yolo = YOLOObjectDetector(
                 target_label="any",
                 target_labels=yolo_labels,
+                model_path=args.model,
                 conf_threshold=args.assistant_yolo_conf,
+                iou_threshold=args.yolo_iou,
+                class_names_file=yn or None,
             )
         except Exception as exc:
             print(f"[Assistant] YOLO init failed: {exc}")
             assistant_yolo = None
-        try:
-            assistant_template = TemplateObjectDetector(
-                reference_dir=args.reference_dir,
-                label="labubu",
-                min_inliers=args.template_min_inliers,
-            )
-        except Exception as exc:
-            print(f"[Assistant] Template init skipped: {exc}")
-            assistant_template = None
 
     try:
         hand_tracker = MediaPipeHandTracker()
@@ -2727,6 +3450,9 @@ def run_webcam(args: argparse.Namespace, cfg: DemoConfig) -> None:
         # 演示兜底：最近一次非空稳定检测（与 memory_ttl 独立，见 _build_merged_for_qa）
         "scene_snapshot_dets": None,
         "scene_snapshot_ts": 0.0,
+        # 连续引导：用户问一次「X 在哪」后自动持续播报，直到摸到 X。
+        "active_track": None,
+        "touch_hint_until": 0.0,
     }
     # 握拳抓罐时手部关键点易丢，略延长「上一帧手框」供触碰判断与问答
     _HAND_STICKY_S = 1.85
@@ -2873,6 +3599,12 @@ def run_webcam(args: argparse.Namespace, cfg: DemoConfig) -> None:
             hand_point_qa: Optional[tuple[int, int]] = None
             hand_bbox_qa: Optional[tuple[int, int, int, int]] = None
             scene_detections: list[Detection] = []
+            track_kind_log = ""
+            track_dist_m_log = ""
+            track_req_log = ""
+            track_side_log = ""
+            track_on_log = 0
+            track_locked_side_log = ""
             if runtime_state["paused"]:
                 detection = None
                 hand_state = None
@@ -2897,16 +3629,8 @@ def run_webcam(args: argparse.Namespace, cfg: DemoConfig) -> None:
                     hand_point_qa = runtime_state.get("hand_sticky_tip")
 
                 if args.assistant_mode:
-                    yolo_dets: list[Detection] = []
-                    tpl_dets: list[Detection] = []
                     if assistant_yolo is not None:
-                        yolo_dets = assistant_yolo.detect_all(frame)
-                    if assistant_template is not None:
-                        tpl_dets = assistant_template.detect_all(frame)
-                    scene_detections.extend(tpl_dets)
-                    # 不再因「与模板框重叠」丢弃 YOLO：模板在易拉罐上误检拉布布时会把真饮料框整没。
-                    for yd in yolo_dets:
-                        scene_detections.append(yd)
+                        scene_detections.extend(assistant_yolo.detect_all(frame))
                     for det in scene_detections:
                         if not det.color:
                             det.color = dominant_color(frame, det.bbox)
@@ -3065,9 +3789,21 @@ def run_webcam(args: argparse.Namespace, cfg: DemoConfig) -> None:
                         demo_detection_fallback=used_snap,
                     )
                     if not reply:
-                        reply = "我在，请再说一遍你的问题。" if q_lang == "zh" else "I'm here, please repeat your question."
+                        reply = "请再说一遍你的问题。" if q_lang == "zh" else "Please repeat your question."
                     runtime_state["status"] = f"问答：{reply}" if q_lang == "zh" else f"QnA: {reply}"
                     voice_engine.send_answer(reply, q_lang)
+                    track_req = _extract_continuous_track_request(q_text)
+                    if track_req is not None:
+                        runtime_state["active_track"] = _build_active_track_state(
+                            track_req,
+                            merged,
+                            hand_point_qa,
+                            hand_bbox_qa,
+                            frame.shape,
+                            q_lang,
+                            perspective_self=(args.perspective == "self"),
+                            now_ts=now_ts,
+                        )
             elif not use_voice_engine and args.assistant_mode and pending_utterances:
                 utterance = pending_utterances.pop(0)
                 session_lang = runtime_state.get("session_lang", "")
@@ -3100,37 +3836,152 @@ def run_webcam(args: argparse.Namespace, cfg: DemoConfig) -> None:
                 if reply:
                     runtime_state["status"] = f"问答：{reply}" if reply_lang == "zh" else f"QnA: {reply}"
                     _speak_and_gate(reply, speech, voice_listener, runtime_state)
+                    track_req = _extract_continuous_track_request(utterance)
+                    if track_req is not None:
+                        runtime_state["active_track"] = _build_active_track_state(
+                            track_req,
+                            merged,
+                            hand_point_qa,
+                            hand_bbox_qa,
+                            frame.shape,
+                            reply_lang,
+                            perspective_self=(args.perspective == "self"),
+                            now_ts=now_ts,
+                        )
                 else:
                     fallback = (
-                        "我在，请再说一遍你的问题。"
+                        "请再说一遍你的问题。"
                         if reply_lang == "zh"
-                        else "I'm here, please repeat your question."
+                        else "Please repeat your question."
                     )
                     runtime_state["status"] = f"问答：{fallback}" if reply_lang == "zh" else f"QnA: {fallback}"
                     _speak_and_gate(fallback, speech, voice_listener, runtime_state)
 
-            if args.assistant_mode:
-                recent_draw = _recent_to_list(
-                    runtime_state["recent_seen"], now_ts, args.memory_ttl
-                )
-                draw_dets = _draw_dets_merge_current_and_memory(
-                    list(scene_detections), recent_draw, frame.shape,
-                )
-                if not draw_dets:
-                    draw_dets = recent_draw
-                if draw_dets:
-                    for sd in draw_dets:
-                        draw_object(frame, sd)
+            if args.assistant_mode and not runtime_state["paused"]:
+                track = runtime_state.get("active_track")
+                if isinstance(track, dict) and track.get("requested"):
+                    track_on_log = 1
+                    track_req_log = str(track.get("requested", ""))
+                    track_side_log = str(track.get("instance_side", ""))
+                    _prune_recent_seen(runtime_state["recent_seen"], now_ts, args.memory_ttl)
+                    merged_track, _ = _build_merged_for_qa(
+                        scene_detections,
+                        runtime_state["recent_seen"],
+                        now_ts,
+                        args.memory_ttl,
+                        runtime_state.get("scene_snapshot_dets"),
+                        float(runtime_state.get("scene_snapshot_ts", 0.0)),
+                        frame_shape=frame.shape,
+                    )
+                    track_text, track_kind, dist_m = _build_continuous_track_update(
+                        track,
+                        merged_track,
+                        hand_point_qa,
+                        hand_bbox_qa,
+                        frame.shape,
+                        perspective_self=(args.perspective == "self"),
+                        drink_hints=args.assistant_mode,
+                    )
+                    track_kind_log = track_kind
+                    if dist_m >= 0.0:
+                        track_dist_m_log = f"{dist_m:.3f}"
+                    lc = track.get("locked_center")
+                    if isinstance(lc, (tuple, list)) and len(lc) >= 2:
+                        track_locked_side_log = _point_side(
+                            (int(float(lc[0])), int(float(lc[1]))),
+                            frame.shape,
+                            (args.perspective == "self"),
+                        )
+                    # Require consecutive touch frames to avoid one-frame perspective false positives.
+                    if track_kind == "touched":
+                        streak = int(track.get("touch_streak", 0)) + 1
+                        track["touch_streak"] = streak
+                        if streak < 3:
+                            track_kind = "guiding"
+                            track_text = ""
+                    else:
+                        track["touch_streak"] = 0
+                    interval = (
+                        _CONTINUOUS_TRACK_SPEAK_INTERVAL_S
+                        if track_kind in {"guiding", "need_hand"}
+                        else _CONTINUOUS_TRACK_LOST_INTERVAL_S
+                    )
+                    due = now_ts >= float(track.get("next_speak_ts", 0.0))
+                    prev_kind = str(track.get("last_spoken_kind", ""))
+                    prev_text = str(track.get("last_text", ""))
+                    prev_spoken_dist = float(track.get("last_spoken_dist_m", -1.0))
+                    prev_spoken_ts = float(track.get("last_spoken_ts", 0.0))
+                    dist_changed = (
+                        dist_m >= 0.0
+                        and prev_spoken_dist >= 0.0
+                        and abs(dist_m - prev_spoken_dist) >= _CONTINUOUS_TRACK_DIST_DELTA_M
+                    )
+                    force_update = (
+                        prev_spoken_ts <= 0.0
+                        or (now_ts - prev_spoken_ts) >= _CONTINUOUS_TRACK_FORCE_UPDATE_S
+                    )
+                    meaningful_change = (
+                        track_kind != prev_kind
+                        or track_text != prev_text
+                        or dist_changed
+                    )
+                    should_speak = track_kind == "touched" or (due and (meaningful_change or force_update))
+                    if should_speak and track_text:
+                            runtime_state["status"] = (
+                                f"持续引导：{track_text}"
+                                if str(track.get("lang", "zh")).startswith("zh")
+                                else f"Continuous guidance: {track_text}"
+                            )
+                            if use_voice_engine and voice_engine is not None:
+                                voice_engine.send_answer(track_text, str(track.get("lang", "zh")))
+                            else:
+                                _speak_and_gate(track_text, speech, voice_listener, runtime_state)
+                            track["last_text"] = track_text
+                            track["last_spoken_kind"] = track_kind
+                            track["last_spoken_dist_m"] = dist_m if dist_m >= 0.0 else prev_spoken_dist
+                            track["last_spoken_ts"] = now_ts
+                    if due:
+                        track["next_speak_ts"] = now_ts + interval
+                    if dist_m >= 0.0:
+                        track["last_dist_m"] = dist_m
+                    if track_kind == "touched":
+                        runtime_state["touch_hint_until"] = now_ts + 2.4
+                        runtime_state["active_track"] = None
+
+            show_debug = ui_state.get("view_mode", "blind") == "debug"
+            if show_debug:
+                if args.assistant_mode:
+                    recent_draw = _recent_to_list(
+                        runtime_state["recent_seen"], now_ts, args.memory_ttl
+                    )
+                    draw_dets = _draw_dets_merge_current_and_memory(
+                        list(scene_detections), recent_draw, frame.shape,
+                    )
+                    if not draw_dets:
+                        draw_dets = recent_draw
+                    if draw_dets:
+                        for sd in draw_dets:
+                            draw_object(frame, sd)
+                    else:
+                        draw_object(frame, detection)
                 else:
                     draw_object(frame, detection)
-            else:
-                draw_object(frame, detection)
-            draw_hand(frame, hand_state)
+                draw_hand(frame, hand_state)
 
-            if object_point is not None and hand_point is not None:
-                cv2.line(frame, hand_point, object_point, (0, 255, 255), 2)
+                if object_point is not None and hand_point is not None:
+                    cv2.line(frame, hand_point, object_point, (0, 255, 255), 2)
 
             fps = 1.0 / max(1e-6, time.perf_counter() - t0)
+            guide_state = "active" if runtime_state.get("active_track") else (
+                "paused" if runtime_state.get("paused") else "ready"
+            )
+            countdown = -1.0
+            at = runtime_state.get("active_track")
+            if isinstance(at, dict):
+                ns = float(at.get("next_speak_ts", 0.0))
+                if ns > 0.0:
+                    countdown = max(0.0, ns - now_ts)
+            touch_hint_active = now_ts <= float(runtime_state.get("touch_hint_until", 0.0))
             draw_status(
                 frame,
                 guidance_output.text,
@@ -3139,30 +3990,24 @@ def run_webcam(args: argparse.Namespace, cfg: DemoConfig) -> None:
                 mode="webcam",
                 flip=ui_state["flip"],
                 rotate=ui_state["rotate"],
+                view_mode=str(ui_state.get("view_mode", "blind")),
+                voice_on=bool(args.voice_control),
+                target_label=str(runtime_state.get("target_label", "any")),
+                guide_state=guide_state,
+                next_speak_countdown_s=countdown,
+                touch_hint_active=touch_hint_active,
             )
-            ui_state["rects"] = _draw_webcam_controls(
-                frame,
-                ui_state["flip"],
-                ui_state["rotate"],
-                ptt_mode=ui_state["ptt_mode"],
-                ptt_on=ptt_enabled,
-            )
-            if args.voice_control:
-                tip = (
-                    f"Voice ON | target={runtime_state['target_label']} | status={runtime_state['status']}"
-                    if runtime_state["status"]
-                    else f"Voice ON | target={runtime_state['target_label']}"
-                )
-                cv2.putText(
+            if show_debug:
+                ui_state["rects"] = _draw_webcam_controls(
                     frame,
-                    tip[:1000],
-                    (18, 82),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.52,
-                    (255, 220, 120),
-                    1,
-                    cv2.LINE_AA,
+                    ui_state["flip"],
+                    ui_state["rotate"],
+                    ptt_mode=ui_state["ptt_mode"],
+                    ptt_on=ptt_enabled,
+                    view_mode=str(ui_state.get("view_mode", "blind")),
                 )
+            else:
+                ui_state["rects"] = {}
             cv2.imshow(window_name, frame)
 
             if log_writer is not None:
@@ -3175,6 +4020,12 @@ def run_webcam(args: argparse.Namespace, cfg: DemoConfig) -> None:
                         "" if guidance_output.distance_px is None else f"{guidance_output.distance_px:.2f}",
                         guidance_output.text,
                         f"{fps:.2f}",
+                        track_on_log,
+                        track_req_log,
+                        track_side_log,
+                        track_kind_log,
+                        track_dist_m_log,
+                        track_locked_side_log,
                     ]
                 )
 
@@ -3187,6 +4038,8 @@ def run_webcam(args: argparse.Namespace, cfg: DemoConfig) -> None:
                 ui_state["rotate"] = _cycle_option(ROTATE_OPTIONS, ui_state["rotate"])
             if key == ord("p"):
                 ui_state["ptt_mode"] = _cycle_option(PTT_OPTIONS, ui_state["ptt_mode"])
+            if key == ord("u"):
+                ui_state["view_mode"] = _cycle_option(VIEW_OPTIONS, ui_state["view_mode"])
             if key == ord(" "):
                 if ui_state["ptt_mode"] == "hold":
                     ptt_hold_until = time.time() + args.ptt_window
@@ -3261,6 +4114,12 @@ def run_synthetic(args: argparse.Namespace, cfg: DemoConfig) -> None:
                         f"{guidance_output.distance_px:.2f}" if guidance_output.distance_px is not None else "",
                         guidance_output.text,
                         f"{fps:.2f}",
+                        0,
+                        "",
+                        "",
+                        "",
+                        "",
+                        "",
                     ]
                 )
 
