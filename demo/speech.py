@@ -213,9 +213,6 @@ class SpeechEngine:
             except queue.Empty:
                 continue
 
-            if self._engine is None:
-                continue
-
             self._speak_text(text, lang_hint)
 
     def close(self) -> None:

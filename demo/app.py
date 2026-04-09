@@ -4075,9 +4075,14 @@ def run_synthetic(args: argparse.Namespace, cfg: DemoConfig) -> None:
     )
     speech = SpeechEngine(
         enabled=not args.no_speech,
-        cooldown_s=cfg.speech_cooldown_s,
+        cooldown_s=2.0,
         language=args.lang,
     )
+    speech._sync_mode = False
+    if speech.enabled and speech._worker is None:
+        import threading
+        speech._worker = threading.Thread(target=speech._speak_worker, daemon=True)
+        speech._worker.start()
     log_fp, log_writer = init_csv_logger(args.log_file)
 
     frame_id = 0
@@ -4086,6 +4091,7 @@ def run_synthetic(args: argparse.Namespace, cfg: DemoConfig) -> None:
             t0 = time.perf_counter()
             frame, hand_point, object_point = scene.render()
             guidance_output = guidance.generate(hand_point, object_point)
+            speech._drain_queue()
             speech.maybe_speak(guidance_output.text)
 
             cv2.line(frame, hand_point, object_point, (0, 255, 255), 2)
