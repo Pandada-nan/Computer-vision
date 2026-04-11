@@ -141,6 +141,16 @@ python demo/app.py --mode webcam --model yolov8n.pt --target-label bottle --lang
 
 主程序与拍照模式默认 **`--flip none`**（避免手机流左右与真实摆放不一致）。若你本机画面左右反了，再改为 `horizontal`。
 
+### 前置/后置摄像头配置
+
+**普通引导模式（非 assistant-mode）**：
+- **前置摄像头**：请设置 `--flip horizontal`
+- **后置摄像头**：请设置 `--flip none`
+
+**启用 assistant-mode（问答模式）**：
+- **前置摄像头**：请设置 `--flip none --perspective self`
+- **后置摄像头**：请设置 `--flip none --perspective camera`
+
 镜像翻转：
 
 ```bash

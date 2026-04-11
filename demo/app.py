@@ -4029,8 +4029,12 @@ def run_webcam(args: argparse.Namespace, cfg: DemoConfig) -> None:
                     ]
                 )
 
-            key = cv2.waitKey(1) & 0xFF
-            if key == ord("q"):
+            # Check if window was closed by user clicking X button
+            if cv2.getWindowProperty(window_name, cv2.WND_PROP_VISIBLE) < 1:
+                break
+
+            key = cv2.waitKey(50) & 0xFF
+            if key == ord("q") or key == 27:  # q or ESC
                 break
             if key == ord("f"):
                 ui_state["flip"] = _cycle_option(FLIP_OPTIONS, ui_state["flip"])
@@ -4045,23 +4049,34 @@ def run_webcam(args: argparse.Namespace, cfg: DemoConfig) -> None:
                     ptt_hold_until = time.time() + args.ptt_window
                 elif ui_state["ptt_mode"] == "toggle":
                     ptt_toggle_on = not ptt_toggle_on
-            if runtime_state["quit"]:
-                break
+            if key == ord("v"):
+                # Toggle perspective mode: self <-> camera
+                if args.perspective == "self":
+                    args.perspective = "camera"
+                    print("[Perspective] Switched to CAMERA mode (image pixel based)")
+                else:
+                    args.perspective = "self"
+                    print("[Perspective] Switched to SELF mode (body-centric)")
 
             frame_id += 1
             if args.max_frames > 0 and frame_id >= args.max_frames:
                 break
     finally:
-        cap.release()
-        if hand_tracker is not None:
-            hand_tracker.close()
-        speech.close()
-        voice_listener.close()
+        # Stop all background threads and resources first (same order as synthetic mode cleanup)
         if voice_engine is not None:
             voice_engine.close()
+        voice_listener.close()
+        speech.close()
+        if hand_tracker is not None:
+            hand_tracker.close()
         if log_fp is not None:
             log_fp.close()
+        cap.release()
+        
+        # Force destroy all windows and wait for cleanup
         cv2.destroyAllWindows()
+        for _ in range(3):
+            cv2.waitKey(100)
 
 
 def run_synthetic(args: argparse.Namespace, cfg: DemoConfig) -> None:
@@ -4130,9 +4145,14 @@ def run_synthetic(args: argparse.Namespace, cfg: DemoConfig) -> None:
                 )
 
             key = cv2.waitKey(30) & 0xFF
-            if key == ord("q"):
+            if key == ord("q") or key == 27:  # q or ESC
                 break
             scene.update(key)
+            
+            # Check if window was closed by user clicking X button
+            window_name = "Vision-Assisted Grasping Demo"
+            if cv2.getWindowProperty(window_name, cv2.WND_PROP_VISIBLE) < 1:
+                break
 
             frame_id += 1
             if args.max_frames > 0 and frame_id >= args.max_frames:
@@ -4141,7 +4161,11 @@ def run_synthetic(args: argparse.Namespace, cfg: DemoConfig) -> None:
         speech.close()
         if log_fp is not None:
             log_fp.close()
+        
+        # Force destroy all windows and wait for cleanup
         cv2.destroyAllWindows()
+        for _ in range(3):
+            cv2.waitKey(100)
 
 
 def main() -> None:
